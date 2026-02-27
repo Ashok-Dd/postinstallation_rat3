@@ -22,7 +22,11 @@
     <!-- Notifications (Android 13+) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
-    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>
+    <!-- Sensor detection: probe Camera2 availability to detect if camera is in use -->
+    <uses-permission android:name="android.permission.CAMERA" />
+
+    <!-- App scanning: enumerate all installed packages -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
 
     <!-- ── App ─────────────────────────────────────────────────────────────── -->
 

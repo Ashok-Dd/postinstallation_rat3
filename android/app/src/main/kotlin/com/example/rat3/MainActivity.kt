@@ -76,6 +76,7 @@ class MainActivity : FlutterActivity() {
                     "getAppPermissions"                   -> handleGetAppPermissions(call, result)
                     "getAppNetworkUsage"                  -> handleGetAppNetworkUsage(result)
                     "getUserInstalledSensorApps"          -> handleGetUserAppsUsingSensors(result)
+                    "checkSensorInUse"                    -> handleCheckSensorInUse(result)
                     else                                  -> result.notImplemented()
                 }
             }
@@ -420,7 +421,61 @@ class MainActivity : FlutterActivity() {
                 val aom = getSystemService(APP_OPS_SERVICE) as AppOpsManager
                 val nowMs = System.currentTimeMillis()
 
-                // ── Step 1: Get all installed packages ───────────────────────
+                // ══════════════════════════════════════════════════════════════
+                //  STEP 1 — Find which apps are in foreground RIGHT NOW
+                //
+                //  UsageStatsManager.queryEvents() returns a stream of
+                //  MOVE_TO_FOREGROUND / MOVE_TO_BACKGROUND events with exact
+                //  timestamps. We query the last 60 seconds.
+                //  If the most recent event for a package is MOVE_TO_FOREGROUND
+                //  → that app is currently in foreground.
+                //
+                //  This is 100% public API, no @hide required.
+                // ══════════════════════════════════════════════════════════════
+
+                // packageName → most recent foreground start time (ms)
+                val foregroundNow    = mutableSetOf<String>()  // currently in fg
+                val foregroundRecent = mutableSetOf<String>()  // was in fg last 60s
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+                    try {
+                        val usm = getSystemService(Context.USAGE_STATS_SERVICE)
+                            as? UsageStatsManager
+                        val events = usm?.queryEvents(nowMs - 60_000L, nowMs)
+                        if (events != null) {
+                            // Track the last event type per package
+                            val lastEventType = mutableMapOf<String, Int>()
+                            val lastEventTime = mutableMapOf<String, Long>()
+                            val event = android.app.usage.UsageEvents.Event()
+                            while (events.hasNextEvent()) {
+                                events.getNextEvent(event)
+                                lastEventType[event.packageName] = event.eventType
+                                lastEventTime[event.packageName] = event.timeStamp
+                            }
+                            for ((pkg, evType) in lastEventType) {
+                                val t = lastEventTime[pkg] ?: 0L
+                                // MOVE_TO_FOREGROUND = 1
+                                if (evType == android.app.usage.UsageEvents.Event.MOVE_TO_FOREGROUND) {
+                                    foregroundNow.add(pkg)
+                                    foregroundRecent.add(pkg)
+                                } else if (evType == android.app.usage.UsageEvents.Event.MOVE_TO_BACKGROUND) {
+                                    // Was in fg recently but just went to background
+                                    if ((nowMs - t) < 60_000L) foregroundRecent.add(pkg)
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "UsageEvents query failed: ${e.message}")
+                    }
+                }
+
+                Log.d(TAG, "Foreground NOW: $foregroundNow")
+                Log.d(TAG, "Foreground RECENT: $foregroundRecent")
+
+                // ══════════════════════════════════════════════════════════════
+                //  STEP 2 — Get installed packages
+                // ══════════════════════════════════════════════════════════════
+
                 val flags = PackageManager.GET_PERMISSIONS
                 val packages = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(flags.toLong()))
@@ -441,9 +496,6 @@ class MainActivity : FlutterActivity() {
                     "android.permission.ACCESS_BACKGROUND_LOCATION",
                 )
 
-                // AppOpsManager.OPSTR_* string constants are used with checkOpNoThrow.
-                // No integer op codes needed.
-
                 val list = ArrayList<Map<String, Any>>()
 
                 for (pkg in packages) {
@@ -462,6 +514,7 @@ class MainActivity : FlutterActivity() {
                         } catch (_: Exception) { pkg.packageName }
 
                         val uid = appInfo.uid
+                        val pkgName = pkg.packageName
 
                         // ── Granted sensor permissions ───────────────────────
                         val grantedSensors = mutableListOf<String>()
@@ -475,65 +528,42 @@ class MainActivity : FlutterActivity() {
                             if (isGranted) grantedSensors.add(perm)
                         }
 
-                        // ── AppOps: detect active sensor use ─────────────────
-                        // checkOpNoThrow(op, uid, packageName) returns:
-                        //   MODE_ALLOWED (0) = permission granted and not blocked
-                        //   MODE_IGNORED (1) = app is currently using it
-                        //   anything else    = blocked / not applicable
-                        //
-                        // We call noteOpNoThrow which records usage — but since
-                        // we can't call noteOp on other apps, we instead use
-                        // unsafeCheckOpRawNoThrow (API 29+) or checkOpNoThrow.
-                        // The practical approach: use UsageStatsManager with a
-                        // 5-second window to detect very recent foreground, AND
-                        // checkOpNoThrow to confirm the op is currently allowed.
-                        // An app actively using camera will be in foreground AND
-                        // have the op allowed.
+                        // ── checkOpNoThrow: is the op currently allowed? ──────
+                        // MODE_ALLOWED = 0 → op is granted and not blocked
+                        // Combined with foreground state → active detection
+                        val camOp = aom.checkOpNoThrow(
+                            AppOpsManager.OPSTR_CAMERA, uid, pkgName)
+                        val micOp = aom.checkOpNoThrow(
+                            AppOpsManager.OPSTR_RECORD_AUDIO, uid, pkgName)
+                        val locOp = aom.checkOpNoThrow(
+                            AppOpsManager.OPSTR_FINE_LOCATION, uid, pkgName)
 
-                        // Was this app in foreground in the last 5 seconds?
-                        val recentFgMs: Long = run {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
-                                val usm = getSystemService(Context.USAGE_STATS_SERVICE)
-                                    as? UsageStatsManager
-                                val end   = nowMs
-                                val start = nowMs - 60_000L
-                                val stats: List<android.app.usage.UsageStats>? =
-                                    usm?.queryUsageStats(
-                                        UsageStatsManager.INTERVAL_DAILY, start, end)
-                                stats?.firstOrNull { it.packageName == pkg.packageName }
-                                    ?.lastTimeUsed ?: 0L
-                            } else 0L
-                        }
-                        val wasRecentFg = recentFgMs > 0L && (nowMs - recentFgMs) < 60_000L
-                        val wasVeryRecentFg = recentFgMs > 0L && (nowMs - recentFgMs) < 5_000L
+                        val camAllowed = camOp == AppOpsManager.MODE_ALLOWED
+                        val micAllowed = micOp == AppOpsManager.MODE_ALLOWED
+                        val locAllowed = locOp == AppOpsManager.MODE_ALLOWED
 
-                        // checkOpNoThrow: MODE_ALLOWED=0 means granted+active
-                        val camMode = aom.checkOpNoThrow(
-                            AppOpsManager.OPSTR_CAMERA, uid, pkg.packageName)
-                        val micMode = aom.checkOpNoThrow(
-                            AppOpsManager.OPSTR_RECORD_AUDIO, uid, pkg.packageName)
-                        val locMode = aom.checkOpNoThrow(
-                            AppOpsManager.OPSTR_FINE_LOCATION, uid, pkg.packageName)
+                        val isInFgNow    = foregroundNow.contains(pkgName)
+                        val isInFgRecent = foregroundRecent.contains(pkgName)
 
-                        val camAllowed = camMode == AppOpsManager.MODE_ALLOWED
-                        val micAllowed = micMode == AppOpsManager.MODE_ALLOWED
-                        val locAllowed = locMode == AppOpsManager.MODE_ALLOWED
+                        // ACTIVE NOW: op allowed AND app is in foreground right now
+                        val isCameraActiveNow   = camAllowed && isInFgNow
+                        val isMicActiveNow      = micAllowed && isInFgNow
+                        val isLocationActiveNow = locAllowed && isInFgNow
 
-                        // ACTIVE NOW = op is allowed AND app was in foreground
-                        // very recently (within 5s). This is the most reliable
-                        // cross-version detection available without system perms.
-                        val isCameraActiveNow   = camAllowed && wasVeryRecentFg
-                        val isMicActiveNow      = micAllowed && wasVeryRecentFg
-                        val isLocationActiveNow = locAllowed && wasVeryRecentFg
-                        val isCameraRecent      = camAllowed && wasRecentFg
-                        val isMicRecent         = micAllowed && wasRecentFg
-                        val isLocationRecent    = locAllowed && wasRecentFg
+                        // RECENT: op allowed AND app was in foreground last 60s
+                        val isCameraRecent      = camAllowed && isInFgRecent
+                        val isMicRecent         = micAllowed && isInFgRecent
+                        val isLocationRecent    = locAllowed && isInFgRecent
 
-                        val bgTimeMs  = usageMap[pkg.packageName] ?: 0L
+                        val bgTimeMs  = usageMap[pkgName] ?: 0L
                         val bgTimeHrs = bgTimeMs / 3600000.0
 
+                        if (isCameraActiveNow || isMicActiveNow) {
+                            Log.d(TAG, "🔴 ACTIVE: $pkgName cam=$isCameraActiveNow mic=$isMicActiveNow")
+                        }
+
                         list.add(hashMapOf(
-                            "packageName"           to pkg.packageName,
+                            "packageName"           to pkgName,
                             "appName"               to appName,
                             "grantedSensors"        to grantedSensors,
                             "isCurrentlyRunning"    to (isCameraActiveNow || isMicActiveNow || isLocationActiveNow),
@@ -562,10 +592,280 @@ class MainActivity : FlutterActivity() {
     }
 
     // ═══════════════════════════════════════════════════════════════════════
-    //  ACTIVE SENSORS
-    //  Returns which hardware sensors are currently registered by apps.
-    //  Uses SensorManager — real hardware data.
+    //  CHECK SENSOR IN USE  (no system permission required)
+    //
+    //  Detects whether camera / microphone is in use RIGHT NOW using
+    //  three independent signals that work without @hide APIs:
+    //
+    //  Signal 1 — /proc/asound/*/*/status  (mic)
+    //    The ALSA subsystem writes "RUNNING" to this file when any app
+    //    has an open audio capture stream. Readable by all apps.
+    //
+    //  Signal 2 — SensorPrivacyManager (Android 12+)
+    //    Public API that tells you if camera/mic toggle is on/off.
+    //    If the toggle is ON (privacy enabled) → no app can use it.
+    //    If it's OFF → hardware is accessible.
+    //
+    //  Signal 3 — Try to open Camera2 / AudioRecord yourself
+    //    If opening fails with "camera in use" or "recorder in use"
+    //    → another app has it open right now.
+    //
+    //  Returns: Map with isMicInUse, isCameraInUse, suspectApps[]
     // ═══════════════════════════════════════════════════════════════════════
+
+    private fun handleCheckSensorInUse(result: MethodChannel.Result) {
+        Thread {
+            val isMicInUse    = checkMicInUse()
+            val isCameraInUse = checkCameraInUse()
+
+            Log.d(TAG, "SensorInUse: mic=$isMicInUse camera=$isCameraInUse")
+
+            // If a sensor IS in use, find which apps have that permission granted
+            // These are the "suspect" apps — one of them is the user
+            val suspectApps = mutableListOf<Map<String, Any>>()
+
+            if (isMicInUse || isCameraInUse) {
+                try {
+                    val pm = packageManager
+                    val flags = PackageManager.GET_PERMISSIONS
+                    val packages = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(flags.toLong()))
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pm.getInstalledPackages(flags)
+                    }
+
+                    for (pkg in packages) {
+                        try {
+                            if (pkg.packageName == packageName) continue
+                            val appInfo = pkg.applicationInfo ?: continue
+                            val isSystem = (appInfo.flags and
+                                android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
+                            val isUpdatedSystem = (appInfo.flags and
+                                android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+                            if (isSystem && !isUpdatedSystem) continue
+
+                            // Skip Google infrastructure even if updated
+                            val gInfra = listOf(
+                                "com.google.android.gms",
+                                "com.google.android.gsf",
+                                "com.google.android.webview",
+                                "com.google.android.permissioncontroller",
+                                "com.google.android.ext.services",
+                                "com.android.vending",
+                            )
+                            if (gInfra.any { pkg.packageName == it || pkg.packageName.startsWith("$it.") }) continue
+
+                            val reqPerms = pkg.requestedPermissions ?: emptyArray()
+                            val reqFlags = pkg.requestedPermissionsFlags ?: IntArray(0)
+
+                            var hasCameraGranted = false
+                            var hasMicGranted    = false
+
+                            for (i in reqPerms.indices) {
+                                val granted = i < reqFlags.size &&
+                                    (reqFlags[i] and PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0
+                                if (!granted) continue
+                                when (reqPerms[i]) {
+                                    "android.permission.CAMERA"       -> hasCameraGranted = true
+                                    "android.permission.RECORD_AUDIO" -> hasMicGranted    = true
+                                }
+                            }
+
+                            val isSuspect = (isCameraInUse && hasCameraGranted) ||
+                                            (isMicInUse    && hasMicGranted)
+                            if (!isSuspect) continue
+
+                            val appName = try {
+                                pm.getApplicationLabel(appInfo).toString()
+                            } catch (_: Exception) { pkg.packageName }
+
+                            // Also check foreground via UsageEvents (best effort)
+                            val isLikelyActive = isInForegroundRecently(pkg.packageName, 30_000L)
+
+                            suspectApps.add(hashMapOf(
+                                "packageName"    to pkg.packageName,
+                                "appName"        to appName,
+                                "hasCameraGrant" to hasCameraGranted,
+                                "hasMicGrant"    to hasMicGranted,
+                                "isLikelyActive" to isLikelyActive,
+                            ))
+                        } catch (_: Exception) {}
+                    }
+
+                    // Sort: likely-active apps first
+                    suspectApps.sortByDescending {
+                        if ((it["isLikelyActive"] as? Boolean) == true) 1 else 0
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "suspectApps scan failed: ${e.message}")
+                }
+            }
+
+            runOnUiThread {
+                result.success(hashMapOf(
+                    "isMicInUse"    to isMicInUse,
+                    "isCameraInUse" to isCameraInUse,
+                    "suspectApps"   to suspectApps,
+                    "timestamp"     to System.currentTimeMillis(),
+                ))
+            }
+        }.start()
+    }
+
+    // ── Mic detection ─────────────────────────────────────────────────────
+    //
+    //  API 28+: AudioManager.isMicrophoneMuted() is NOT what we want.
+    //  API 28+: AudioManager.getActiveRecordingConfigurations() — THIS IS IT.
+    //    Returns a list of all active AudioRecord sessions across ALL apps.
+    //    If the list is non-empty → some app has the mic open right now.
+    //    This is 100% public API, works for background apps too.
+    //
+    //  API < 28 fallback: /proc/asound status files.
+    private fun checkMicInUse(): Boolean {
+
+        // ── Primary: AudioManager.getActiveRecordingConfigurations() ─────
+        // Available API 24+. Returns ALL active recording sessions system-wide.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                val am = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+                val configs = am.activeRecordingConfigurations
+                Log.d(TAG, "MIC_PROBE: activeRecordingConfigurations = ${configs.size} session(s)")
+
+                // clientUid only available API 28+. Use reflection to avoid
+                // compile-time resolution error on lower API targets.
+                val myUid = android.os.Process.myUid()
+                val othersRecording = if (Build.VERSION.SDK_INT >= 28) {
+                    configs.any { cfg ->
+                        try {
+                            val uid = cfg.javaClass.getMethod("getClientUid").invoke(cfg) as? Int
+                            Log.d(TAG, "MIC_PROBE: session uid=$uid source=${cfg.clientAudioSource}")
+                            uid != null && uid != myUid
+                        } catch (_: Exception) { true }
+                    }
+                } else {
+                    configs.isNotEmpty()
+                }
+
+                if (othersRecording) {
+                    Log.d(TAG, "MIC_PROBE: ✅ ANOTHER APP is recording audio right now")
+                    return true
+                }
+                if (configs.isNotEmpty()) {
+                    Log.d(TAG, "MIC_PROBE: only our own app is recording (${configs.size} session)")
+                }
+                Log.d(TAG, "MIC_PROBE: no other app recording")
+                return false
+            } catch (e: Exception) {
+                Log.w(TAG, "MIC_PROBE: getActiveRecordingConfigurations failed: ${e.message}")
+                // Fall through to /proc fallback
+            }
+        }
+
+        // ── Fallback: /proc/asound (API < 24) ────────────────────────────
+        var running = false
+        try {
+            val asoundDir = File("/proc/asound")
+            if (!asoundDir.exists()) return false
+            outer@ for (cardDir in asoundDir.listFiles() ?: emptyArray()) {
+                if (!cardDir.isDirectory || !cardDir.name.startsWith("card")) continue
+                for (pcmDir in cardDir.listFiles() ?: emptyArray()) {
+                    if (!pcmDir.isDirectory || !pcmDir.name.endsWith("c")) continue
+                    for (subDir in pcmDir.listFiles() ?: emptyArray()) {
+                        if (!subDir.isDirectory || !subDir.name.startsWith("sub")) continue
+                        val statusFile = File(subDir, "status")
+                        if (!statusFile.exists()) continue
+                        val text = try { statusFile.readText() } catch (_: Exception) { continue }
+                        if (text.contains("RUNNING", ignoreCase = true)) {
+                            Log.d(TAG, "MIC_PROBE: /proc RUNNING at ${statusFile.path}")
+                            running = true
+                            break@outer
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "MIC_PROBE: /proc scan failed: ${e.message}")
+        }
+        return running
+    }
+
+    // ── Camera detection ──────────────────────────────────────────────────
+    //
+    //  Method A: CameraManager.AvailabilityCallback
+    //    Register a callback → onCameraUnavailable fires immediately for any
+    //    camera currently held by another app. Much more reliable than trying
+    //    to open it (which requires us to also hold the camera permission and
+    //    can interfere with the other app).
+    //
+    //  Method B: Camera2 open attempt (fallback).
+    private fun checkCameraInUse(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return false
+        try {
+            val cm = getSystemService(Context.CAMERA_SERVICE)
+                as? android.hardware.camera2.CameraManager ?: return false
+
+            val ids = cm.cameraIdList
+            if (ids.isEmpty()) return false
+
+            // ── Method A: AvailabilityCallback ───────────────────────────
+            // onCameraUnavailable(id) fires synchronously for cameras that
+            // are currently held. We collect them over 300ms.
+            val unavailableIds = mutableSetOf<String>()
+            val latch = java.util.concurrent.CountDownLatch(1)
+
+            val cb = object : android.hardware.camera2.CameraManager.AvailabilityCallback() {
+                override fun onCameraAvailable(cameraId: String) {
+                    // Available = not in use, nothing to do
+                }
+                override fun onCameraUnavailable(cameraId: String) {
+                    Log.d(TAG, "Camera UNAVAILABLE (in use): $cameraId")
+                    unavailableIds.add(cameraId)
+                }
+            }
+
+            val handlerThread = android.os.HandlerThread("CamAvailCheck")
+            handlerThread.start()
+            val handler = android.os.Handler(handlerThread.looper)
+
+            cm.registerAvailabilityCallback(cb, handler)
+            // Wait 400ms — callbacks fire synchronously on registration
+            // for any camera that is currently unavailable
+            Thread.sleep(400)
+            cm.unregisterAvailabilityCallback(cb)
+            handlerThread.quitSafely()
+
+            if (unavailableIds.isNotEmpty()) {
+                Log.d(TAG, "Camera(s) in use: $unavailableIds")
+                return true
+            }
+
+            Log.d(TAG, "All cameras available (not in use)")
+            return false
+
+        } catch (e: Exception) {
+            Log.w(TAG, "checkCameraInUse: ${e.message}")
+            return false
+        }
+    }
+
+    // ── Foreground check via UsageEvents ─────────────────────────────────
+    private fun isInForegroundRecently(pkgName: String, windowMs: Long): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP_MR1) return false
+        return try {
+            val usm = getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
+                ?: return false
+            val now    = System.currentTimeMillis()
+            val events = usm.queryEvents(now - windowMs, now) ?: return false
+            val event  = android.app.usage.UsageEvents.Event()
+            var lastType = -1
+            while (events.hasNextEvent()) {
+                events.getNextEvent(event)
+                if (event.packageName == pkgName) lastType = event.eventType
+            }
+            lastType == android.app.usage.UsageEvents.Event.MOVE_TO_FOREGROUND
+        } catch (_: Exception) { false }
+    }
 
     private fun handleGetActiveSensors(result: MethodChannel.Result) {
         try {

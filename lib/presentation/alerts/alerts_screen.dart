@@ -41,41 +41,15 @@ class _AlertsScreenState extends State<AlertsScreen> {
           ),
         ],
       ),
-      floatingActionButton: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.end,
-        children: [
-          // Manual scan FAB
-          FloatingActionButton.extended(
-            heroTag: 'scan_fab',
-            onPressed: ctrl.isScanning ? null : ctrl.performScan,
-            backgroundColor: AppTheme.neonGreen.withOpacity(0.12),
-            elevation: 0,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(10),
-              side: BorderSide(color: AppTheme.neonGreen.withOpacity(0.5)),
-            ),
-            icon: ctrl.isScanning
-                ? const SizedBox(width: 16, height: 16,
-                    child: CircularProgressIndicator(
-                        strokeWidth: 2, color: AppTheme.neonGreen))
-                : const Icon(Icons.radar, color: AppTheme.neonGreen, size: 18),
-            label: Text(ctrl.isScanning ? 'SCANNING…' : 'SCAN NOW',
-                style: AppTheme.labelSmall.copyWith(
-                    color: AppTheme.neonGreen, letterSpacing: 1.5)),
-          ),
-          if (allAlerts.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            FloatingActionButton.small(
+      floatingActionButton: allAlerts.isNotEmpty
+          ? FloatingActionButton.small(
               heroTag: 'clear_fab',
               onPressed: () => _confirmClear(context, ctrl),
               backgroundColor: AppTheme.backgroundElevated,
               child: const Icon(Icons.delete_sweep_outlined,
                   color: AppTheme.neonRed, size: 20),
-            ),
-          ],
-        ],
-      ),
+            )
+          : null,
     );
   }
 

@@ -6,13 +6,18 @@ import 'package:postinstallation_rat3/widgets/common_widgets.dart';
 
 /// SensorScanScreen
 ///
-/// Uses AppOpsManager (Android OS level) to detect which apps are
-/// ACTIVELY using camera/mic/location RIGHT NOW.
+/// Answers two simple questions:
+///   Is the MICROPHONE currently in use by any app?
+///   Is the CAMERA currently in use by any app?
 ///
-/// Detection tiers (from Kotlin AppOpsManager):
-///   🔴 ACTIVE NOW    = used in the last 5 seconds
-///   🟠 RECENT        = used in the last 60 seconds
-///   🟡 HAS PERMISSION = permission granted but not recently used
+/// Mic  → AudioManager.getActiveRecordingConfigurations() (API 24+)
+///         Returns ALL active audio recording sessions system-wide.
+///         If any session belongs to another app → mic is in use.
+///
+/// Camera → CameraManager.AvailabilityCallback
+///           onCameraUnavailable fires for any camera held by any app.
+///
+/// Also lists which apps have the permission granted as "suspects".
 class SensorScanScreen extends StatefulWidget {
   const SensorScanScreen({super.key});
 
@@ -23,26 +28,46 @@ class SensorScanScreen extends StatefulWidget {
 class _SensorScanScreenState extends State<SensorScanScreen> {
   final _platform = PlatformChannelService();
 
-  bool _loading = true;
-  String _status = 'Initializing…';
-  double _progress = 0.0;
+  bool _loading    = false;
   String? _error;
 
-  List<_SensorApp> _cameraApps   = [];
-  List<_SensorApp> _micApps      = [];
-  List<_SensorApp> _locationApps = [];
+  bool _isMicInUse    = false;
+  bool _isCameraInUse = false;
+  List<Map<String, dynamic>> _suspectApps = [];
 
+  List<_PermApp> _cameraApps   = [];
+  List<_PermApp> _micApps      = [];
+  List<_PermApp> _locationApps = [];
+
+  DateTime? _lastScanned;
+
+  // Only show apps that were installed by the user —
+  // not pre-loaded system apps, not ROM components.
+  // We use the isSystemApp flag from Kotlin (FLAG_SYSTEM check)
+  // plus a small blocklist for updated system apps that slip through.
   static const _selfPkg = 'com.example.rat3';
-  static const List<String> _skipPrefixes = [
-    'com.android.', 'android.', 'com.google.android.gms',
-    'com.google.android.gsf', 'com.google.android.webview',
+  static const List<String> _alwaysSkip = [
+    // Google core services that are "updated system apps" but not user apps
+    'com.google.android.gms',
+    'com.google.android.gsf',
+    'com.google.android.webview',
     'com.google.android.networkstack',
     'com.google.android.permissioncontroller',
-    'com.google.android.cellbroadcastreceiver',
+    'com.google.android.ext.services',
+    'com.google.android.ext.shared',
+    'com.android.vending', // Play Store itself
   ];
 
-  bool _skipPkg(String p) =>
-      p == _selfPkg || _skipPrefixes.any((s) => p.startsWith(s));
+  bool _isUserApp(Map<String, dynamic> raw) {
+    final pkg = raw['packageName'] as String? ?? '';
+    if (pkg == _selfPkg) return false;
+    // Kotlin already filtered FLAG_SYSTEM apps, but double-check
+    final isSystem = raw['isSystemApp'] as bool? ?? false;
+    if (isSystem) return false;
+    // Block known Google infrastructure packages
+    if (_alwaysSkip.any((s) => pkg == s || pkg.startsWith('$s.'))) return false;
+    return true;
+  }
 
   @override
   void initState() {
@@ -51,70 +76,56 @@ class _SensorScanScreenState extends State<SensorScanScreen> {
   }
 
   Future<void> _scan() async {
-    setState(() { _loading = true; _error = null; _progress = 0; });
+    setState(() { _loading = true; _error = null; });
     try {
-      _set(0.15, 'Querying AppOps for active sensor usage…');
+      // Hardware-level detection
+      final status = await _platform.checkSensorInUse();
+      _isMicInUse    = status['isMicInUse']    as bool? ?? false;
+      _isCameraInUse = status['isCameraInUse'] as bool? ?? false;
+      final rawSuspects = status['suspectApps'] as List? ?? [];
+      _suspectApps = rawSuspects
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+
+      debugPrint('SENSOR: mic=$_isMicInUse camera=$_isCameraInUse');
+
+      // Permission holders
       final rawApps = await _platform.getUserInstalledSensorApps();
-
-      debugPrint('SENSOR SCAN: ${rawApps.length} apps returned from Kotlin');
-
-      _set(0.8, 'Building sensor access map…');
-
-      final cam = <_SensorApp>[];
-      final mic = <_SensorApp>[];
-      final loc = <_SensorApp>[];
+      final cam = <_PermApp>[];
+      final mic = <_PermApp>[];
+      final loc = <_PermApp>[];
 
       for (final raw in rawApps) {
-        final pkg  = raw['packageName'] as String? ?? '';
-        final name = raw['appName']     as String? ?? pkg;
-        if (_skipPkg(pkg)) continue;
-
+        final pkg     = raw['packageName'] as String? ?? '';
+        final name    = raw['appName']     as String? ?? pkg;
+        if (!_isUserApp(raw)) continue;
         final granted = List<String>.from(raw['grantedSensors'] as List? ?? []);
-
-        final camNow    = raw['isCameraActiveNow']   as bool? ?? false;
-        final micNow    = raw['isMicActiveNow']      as bool? ?? false;
-        final locNow    = raw['isLocationActiveNow'] as bool? ?? false;
-        final camRecent = raw['isCameraRecent']      as bool? ?? false;
-        final micRecent = raw['isMicRecent']         as bool? ?? false;
-        final locRecent = raw['isLocationRecent']    as bool? ?? false;
-        final bgHrs     = (raw['backgroundTimeHrs']  as num?)?.toDouble() ?? 0.0;
-
-        if (granted.contains('android.permission.CAMERA')) {
-          cam.add(_SensorApp(pkg: pkg, name: name, bgHrs: bgHrs,
-              activeNow: camNow, recentlyActive: camRecent));
-        }
-        if (granted.contains('android.permission.RECORD_AUDIO')) {
-          mic.add(_SensorApp(pkg: pkg, name: name, bgHrs: bgHrs,
-              activeNow: micNow, recentlyActive: micRecent));
-        }
+        final recentFg = raw['isCurrentlyRunning'] as bool? ?? false;
+        if (granted.contains('android.permission.CAMERA'))
+          cam.add(_PermApp(pkg: pkg, name: name, recentFg: recentFg));
+        if (granted.contains('android.permission.RECORD_AUDIO'))
+          mic.add(_PermApp(pkg: pkg, name: name, recentFg: recentFg));
         if (granted.contains('android.permission.ACCESS_FINE_LOCATION') ||
             granted.contains('android.permission.ACCESS_COARSE_LOCATION') ||
-            granted.contains('android.permission.ACCESS_BACKGROUND_LOCATION')) {
-          loc.add(_SensorApp(pkg: pkg, name: name, bgHrs: bgHrs,
-              activeNow: locNow, recentlyActive: locRecent));
-        }
+            granted.contains('android.permission.ACCESS_BACKGROUND_LOCATION'))
+          loc.add(_PermApp(pkg: pkg, name: name, recentFg: recentFg));
       }
 
-      // Sort: active-now first, recent second, rest last
-      int rank(_SensorApp a) => a.activeNow ? 0 : a.recentlyActive ? 1 : 2;
-      cam.sort((a, b) => rank(a).compareTo(rank(b)));
-      mic.sort((a, b) => rank(a).compareTo(rank(b)));
-      loc.sort((a, b) => rank(a).compareTo(rank(b)));
+      cam.sort((a, b) => (b.recentFg ? 1 : 0).compareTo(a.recentFg ? 1 : 0));
+      mic.sort((a, b) => (b.recentFg ? 1 : 0).compareTo(a.recentFg ? 1 : 0));
+      loc.sort((a, b) => (b.recentFg ? 1 : 0).compareTo(a.recentFg ? 1 : 0));
 
-      _set(1.0, 'Done');
       setState(() {
         _cameraApps   = cam;
         _micApps      = mic;
         _locationApps = loc;
+        _lastScanned  = DateTime.now();
         _loading      = false;
       });
     } catch (e) {
       setState(() { _error = e.toString(); _loading = false; });
     }
-  }
-
-  void _set(double p, String msg) {
-    if (mounted) setState(() { _progress = p; _status = msg; });
   }
 
   @override
@@ -139,56 +150,25 @@ class _SensorScanScreenState extends State<SensorScanScreen> {
               color: AppTheme.neonCyan, letterSpacing: 2)),
         ),
         actions: [
-          if (!_loading)
+          if (_loading)
+            const Padding(
+              padding: EdgeInsets.only(right: 12),
+              child: Center(child: SizedBox(width: 18, height: 18,
+                  child: CircularProgressIndicator(
+                      strokeWidth: 2, color: AppTheme.neonGreen))),
+            )
+          else
             IconButton(
               icon: const Icon(Icons.refresh, color: AppTheme.neonGreen),
-              tooltip: 'Re-scan',
               onPressed: _scan,
             ),
         ],
       ),
-      body: _loading ? _buildLoading()
-          : _error != null ? _buildError()
-          : _buildResults(),
+      body: _error != null
+          ? _buildError()
+          : _buildBody(),
     );
   }
-
-  Widget _buildLoading() => Padding(
-    padding: const EdgeInsets.all(32),
-    child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-      Container(
-        width: 80, height: 80,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: AppTheme.neonCyan.withOpacity(0.1),
-          border: Border.all(color: AppTheme.neonCyan.withOpacity(0.4)),
-        ),
-        child: const Icon(Icons.sensors, color: AppTheme.neonCyan, size: 40),
-      ),
-      const SizedBox(height: 32),
-      ClipRRect(
-        borderRadius: BorderRadius.circular(4),
-        child: LinearProgressIndicator(
-          value: _progress, minHeight: 6,
-          backgroundColor: AppTheme.borderColor,
-          valueColor: const AlwaysStoppedAnimation(AppTheme.neonCyan),
-        ),
-      ),
-      const SizedBox(height: 10),
-      Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-        Text('Scanning…', style: AppTheme.bodyMedium),
-        Text('${(_progress * 100).toInt()}%',
-            style: AppTheme.bodyLarge.copyWith(color: AppTheme.neonCyan)),
-      ]),
-      const SizedBox(height: 16),
-      AnimatedSwitcher(
-        duration: const Duration(milliseconds: 250),
-        child: Text(_status, key: ValueKey(_status),
-            style: AppTheme.bodyMedium.copyWith(color: AppTheme.neonCyan),
-            textAlign: TextAlign.center),
-      ),
-    ]),
-  );
 
   Widget _buildError() => Center(child: Column(
     mainAxisAlignment: MainAxisAlignment.center,
@@ -197,173 +177,233 @@ class _SensorScanScreenState extends State<SensorScanScreen> {
       const SizedBox(height: 12),
       Text(_error ?? '', style: AppTheme.bodyMedium, textAlign: TextAlign.center),
       const SizedBox(height: 20),
-      ElevatedButton(
-        onPressed: _scan,
-        style: ElevatedButton.styleFrom(backgroundColor: AppTheme.neonGreen),
-        child: Text('RETRY', style: AppTheme.labelSmall
-            .copyWith(color: AppTheme.backgroundPrimary)),
-      ),
+      ElevatedButton(onPressed: _scan,
+          style: ElevatedButton.styleFrom(backgroundColor: AppTheme.neonGreen),
+          child: Text('RETRY', style: AppTheme.labelSmall
+              .copyWith(color: AppTheme.backgroundPrimary))),
     ],
   ));
 
-  Widget _buildResults() {
-    final activeNowTotal = [_cameraApps, _micApps, _locationApps]
-        .expand((l) => l).where((a) => a.activeNow).length;
-    final recentTotal = [_cameraApps, _micApps, _locationApps]
-        .expand((l) => l).where((a) => !a.activeNow && a.recentlyActive).length;
-
-    final Color bannerColor;
-    final String bannerTitle;
-    final IconData bannerIcon;
-    if (activeNowTotal > 0) {
-      bannerColor = AppTheme.alertRed;
-      bannerTitle = '⚠ $activeNowTotal APP(S) USING SENSORS RIGHT NOW';
-      bannerIcon  = Icons.warning_amber_rounded;
-    } else if (recentTotal > 0) {
-      bannerColor = AppTheme.alertOrange;
-      bannerTitle = '$recentTotal APP(S) USED SENSORS IN LAST 60 SECONDS';
-      bannerIcon  = Icons.history_toggle_off_rounded;
-    } else {
-      bannerColor = AppTheme.neonGreen;
-      bannerTitle = 'NO ACTIVE SENSOR USAGE DETECTED';
-      bannerIcon  = Icons.check_circle_outline;
-    }
-
+  Widget _buildBody() {
     return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 100),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
 
-        // Banner
-        Container(
-          padding: const EdgeInsets.all(12),
-          margin: const EdgeInsets.only(bottom: 12),
-          decoration: BoxDecoration(
-            color: bannerColor.withOpacity(0.07),
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: bannerColor.withOpacity(0.4)),
+        // ── Last scanned timestamp ───────────────────────────────────────
+        if (_lastScanned != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: Row(children: [
+              const Icon(Icons.schedule, size: 11, color: AppTheme.textMuted),
+              const SizedBox(width: 4),
+              Text(
+                'Last scanned: ${_fmt(_lastScanned!)}  •  tap ↻ to rescan',
+                style: AppTheme.bodyMedium.copyWith(
+                    color: AppTheme.textMuted, fontSize: 10),
+              ),
+            ]),
           ),
-          child: Row(children: [
-            Icon(bannerIcon, color: bannerColor, size: 22),
-            const SizedBox(width: 10),
-            Expanded(child: Text(bannerTitle,
-                style: AppTheme.labelSmall.copyWith(
-                    color: bannerColor, fontWeight: FontWeight.w800,
-                    letterSpacing: 0.8))),
-          ]),
-        ),
 
-        // Legend
-        _legendRow('🔴 ACTIVE NOW',       'Using sensor in the last 5 seconds'),
-        _legendRow('🟠 RECENT',           'Used sensor in the last 60 seconds'),
-        _legendRow('🟡 HAS PERMISSION',   'Permission granted, not recently used'),
+        // ── BIG STATUS CARDS ─────────────────────────────────────────────
+        Row(children: [
+          Expanded(child: _BigStatusCard(
+            icon: Icons.mic_rounded,
+            label: 'MICROPHONE',
+            isOn: _isMicInUse,
+            loading: _loading,
+          )),
+          const SizedBox(width: 14),
+          Expanded(child: _BigStatusCard(
+            icon: Icons.videocam_rounded,
+            label: 'CAMERA',
+            isOn: _isCameraInUse,
+            loading: _loading,
+          )),
+        ]),
+
         const SizedBox(height: 20),
 
-        _sensorSection(
-          icon: Icons.videocam_rounded, title: 'CAMERA',
-          color: AppTheme.alertRed, apps: _cameraApps,
-          activeWarning: 'is accessing your CAMERA right now — may be recording video/photo silently.',
-          recentWarning: 'used the camera within the last 60 seconds.',
-        ),
-        if (_cameraApps.isNotEmpty) const SizedBox(height: 16),
+        // ── Suspect apps when hardware is active ─────────────────────────
+        if ((_isMicInUse || _isCameraInUse) && _suspectApps.isNotEmpty) ...[
+          _sectionLabel(Icons.warning_amber_rounded,
+              'POSSIBLE CULPRITS', AppTheme.alertRed),
+          const SizedBox(height: 4),
+          Text(
+            'The ${_isCameraInUse && _isMicInUse ? "camera and mic are" : _isCameraInUse ? "camera is" : "mic is"} '
+            'ON right now. These apps have the permission — one of them is likely using it:',
+            style: AppTheme.bodyMedium.copyWith(
+                color: AppTheme.textMuted, fontSize: 11),
+          ),
+          const SizedBox(height: 8),
+          ..._suspectApps.map((s) => _SuspectTile(
+              app: s,
+              isCameraActive: _isCameraInUse,
+              isMicActive: _isMicInUse)),
+          const SizedBox(height: 20),
+        ],
 
-        _sensorSection(
-          icon: Icons.mic_rounded, title: 'MICROPHONE',
-          color: AppTheme.alertOrange, apps: _micApps,
-          activeWarning: 'is recording audio RIGHT NOW — microphone is open.',
-          recentWarning: 'used the microphone within the last 60 seconds.',
-        ),
-        if (_micApps.isNotEmpty) const SizedBox(height: 16),
+        // ── Show "not detected but here are permission holders" ───────────
+        if (!_isMicInUse && !_isCameraInUse && !_loading) ...[
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: AppTheme.neonGreen.withOpacity(0.06),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: AppTheme.neonGreen.withOpacity(0.3)),
+            ),
+            child: Row(children: [
+              const Icon(Icons.check_circle_outline,
+                  color: AppTheme.neonGreen, size: 20),
+              const SizedBox(width: 10),
+              Expanded(child: Text(
+                'Neither camera nor microphone is in use by any app right now.',
+                style: AppTheme.bodyMedium.copyWith(
+                    color: AppTheme.neonGreen.withOpacity(0.9)),
+              )),
+            ]),
+          ),
+          const SizedBox(height: 20),
+        ],
 
-        _sensorSection(
-          icon: Icons.location_on_rounded, title: 'LOCATION',
-          color: AppTheme.neonYellow, apps: _locationApps,
-          activeWarning: 'is accessing your GPS location right now.',
-          recentWarning: 'accessed your location within the last 60 seconds.',
-        ),
+        // ── Permission holders ───────────────────────────────────────────
+        if (_cameraApps.isNotEmpty) ...[
+          _sectionLabel(Icons.videocam_rounded, 'HAS CAMERA PERMISSION',
+              _isCameraInUse ? AppTheme.alertRed : AppTheme.neonYellow),
+          const SizedBox(height: 6),
+          ..._cameraApps.map((a) => _PermTile(app: a,
+              hardwareOn: _isCameraInUse)),
+          const SizedBox(height: 16),
+        ],
+
+        if (_micApps.isNotEmpty) ...[
+          _sectionLabel(Icons.mic_rounded, 'HAS MICROPHONE PERMISSION',
+              _isMicInUse ? AppTheme.alertOrange : AppTheme.neonYellow),
+          const SizedBox(height: 6),
+          ..._micApps.map((a) => _PermTile(app: a,
+              hardwareOn: _isMicInUse)),
+          const SizedBox(height: 16),
+        ],
+
+        if (_locationApps.isNotEmpty) ...[
+          _sectionLabel(Icons.location_on_rounded, 'HAS LOCATION PERMISSION',
+              AppTheme.neonYellow),
+          const SizedBox(height: 6),
+          ..._locationApps.map((a) => _PermTile(app: a,
+              hardwareOn: false)),
+        ],
       ]),
     );
   }
 
-  Widget _legendRow(String label, String desc) => Padding(
-    padding: const EdgeInsets.only(bottom: 3),
+  Widget _sectionLabel(IconData icon, String title, Color color) => Padding(
+    padding: const EdgeInsets.only(bottom: 2),
     child: Row(children: [
-      Text(label, style: AppTheme.labelSmall.copyWith(fontSize: 10)),
-      const SizedBox(width: 8),
-      Text('—  $desc', style: AppTheme.bodyMedium.copyWith(
-          color: AppTheme.textMuted, fontSize: 10)),
+      Icon(icon, size: 12, color: color),
+      const SizedBox(width: 6),
+      Text(title, style: AppTheme.labelSmall.copyWith(
+          color: color, letterSpacing: 1.2, fontWeight: FontWeight.w700)),
     ]),
   );
 
-  Widget _sensorSection({
-    required IconData icon,
-    required String title,
-    required Color color,
-    required List<_SensorApp> apps,
-    required String activeWarning,
-    required String recentWarning,
-  }) {
-    if (apps.isEmpty) return const SizedBox.shrink();
-    final activeNow = apps.where((a) => a.activeNow).length;
-    final recent    = apps.where((a) => !a.activeNow && a.recentlyActive).length;
-
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Row(children: [
-        Icon(icon, size: 13, color: color),
-        const SizedBox(width: 6),
-        Text(title, style: AppTheme.labelSmall.copyWith(
-            color: color, letterSpacing: 1.2, fontWeight: FontWeight.w700)),
-        const SizedBox(width: 8),
-        if (activeNow > 0) _badge('$activeNow active', AppTheme.alertRed),
-        if (recent > 0) ...[
-          const SizedBox(width: 4),
-          _badge('$recent recent', AppTheme.alertOrange),
-        ],
-        if (activeNow == 0 && recent == 0) _badge('${apps.length}', color),
-      ]),
-      const SizedBox(height: 8),
-      ...apps.map((a) => _AppTile(app: a, color: color,
-          activeWarning: activeWarning, recentWarning: recentWarning)),
-    ]);
-  }
-
-  Widget _badge(String text, Color color) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-    decoration: BoxDecoration(
-      color: color.withOpacity(0.15), borderRadius: BorderRadius.circular(10)),
-    child: Text(text, style: AppTheme.labelSmall.copyWith(
-        color: color, fontSize: 9)),
-  );
+  String _fmt(DateTime t) =>
+      '${t.hour.toString().padLeft(2, '0')}:'
+      '${t.minute.toString().padLeft(2, '0')}:'
+      '${t.second.toString().padLeft(2, '0')}';
 }
 
-// ── App Tile ───────────────────────────────────────────────────────────────
+// ── Big Status Card ────────────────────────────────────────────────────────
 
-class _AppTile extends StatelessWidget {
-  final _SensorApp app;
-  final Color color;
-  final String activeWarning;
-  final String recentWarning;
-  const _AppTile({required this.app, required this.color,
-      required this.activeWarning, required this.recentWarning});
+class _BigStatusCard extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final bool isOn;
+  final bool loading;
+
+  const _BigStatusCard({
+    required this.icon,
+    required this.label,
+    required this.isOn,
+    required this.loading,
+  });
 
   @override
   Widget build(BuildContext context) {
-    final Color tierColor;
-    final String tierLabel;
-    final String? warningText;
+    final color = loading
+        ? AppTheme.textMuted
+        : isOn ? AppTheme.alertRed : AppTheme.neonGreen;
 
-    if (app.activeNow) {
-      tierColor   = AppTheme.alertRed;
-      tierLabel   = '🔴 ACTIVE NOW';
-      warningText = '"${app.name}" $activeWarning';
-    } else if (app.recentlyActive) {
-      tierColor   = AppTheme.alertOrange;
-      tierLabel   = '🟠 RECENT';
-      warningText = '"${app.name}" $recentWarning';
-    } else {
-      tierColor   = AppTheme.neonYellow.withOpacity(0.7);
-      tierLabel   = '🟡 HAS PERMISSION';
-      warningText = null;
-    }
+    final statusText = loading ? 'CHECKING…'
+        : isOn  ? 'ON — IN USE'
+                : 'OFF — NOT IN USE';
+
+    return Container(
+      padding: const EdgeInsets.symmetric(vertical: 22, horizontal: 12),
+      decoration: BoxDecoration(
+        color: color.withOpacity(0.07),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: color.withOpacity(0.5), width: 1.5),
+        boxShadow: isOn ? [BoxShadow(
+            color: color.withOpacity(0.25), blurRadius: 18)] : null,
+      ),
+      child: Column(children: [
+        // Icon with glow ring when ON
+        Stack(alignment: Alignment.center, children: [
+          if (isOn)
+            Container(
+              width: 52, height: 52,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: color.withOpacity(0.18),
+              ),
+            ),
+          Icon(icon, color: color, size: 32),
+        ]),
+        const SizedBox(height: 10),
+        Text(label, style: AppTheme.labelSmall.copyWith(
+            color: color, letterSpacing: 1.2, fontSize: 10,
+            fontWeight: FontWeight.w800)),
+        const SizedBox(height: 6),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          decoration: BoxDecoration(
+            color: color.withOpacity(0.15),
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(color: color.withOpacity(0.4)),
+          ),
+          child: Text(
+            statusText,
+            style: AppTheme.labelSmall.copyWith(
+                color: color, fontSize: 10,
+                fontWeight: FontWeight.w800, letterSpacing: 0.5),
+            textAlign: TextAlign.center,
+          ),
+        ),
+      ]),
+    );
+  }
+}
+
+// ── Suspect Tile ──────────────────────────────────────────────────────────
+
+class _SuspectTile extends StatelessWidget {
+  final Map<String, dynamic> app;
+  final bool isCameraActive;
+  final bool isMicActive;
+  const _SuspectTile({required this.app, required this.isCameraActive,
+      required this.isMicActive});
+
+  @override
+  Widget build(BuildContext context) {
+    final name      = app['appName']        as String? ?? '';
+    final pkg       = app['packageName']    as String? ?? '';
+    final hasCamera = app['hasCameraGrant'] as bool?   ?? false;
+    final hasMic    = app['hasMicGrant']    as bool?   ?? false;
+    final likely    = app['isLikelyActive'] as bool?   ?? false;
+
+    final parts = <String>[
+      if (hasCamera && isCameraActive) 'camera',
+      if (hasMic    && isMicActive)    'mic',
+    ];
 
     return Container(
       margin: const EdgeInsets.only(bottom: 8),
@@ -372,88 +412,110 @@ class _AppTile extends StatelessWidget {
         color: AppTheme.backgroundCard,
         borderRadius: BorderRadius.circular(8),
         border: Border.all(
-          color: app.activeNow ? tierColor.withOpacity(0.7)
-              : app.recentlyActive ? tierColor.withOpacity(0.45)
-              : AppTheme.borderColor,
-          width: app.activeNow ? 1.5 : 1,
-        ),
+            color: AppTheme.alertRed.withOpacity(0.5), width: 1.5),
       ),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(children: [
-          Container(
-            width: 8, height: 8,
-            margin: const EdgeInsets.only(right: 10),
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: tierColor,
-              boxShadow: app.activeNow ? [BoxShadow(
-                color: tierColor.withOpacity(0.6),
-                blurRadius: 8, spreadRadius: 2,
-              )] : null,
-            ),
+      child: Row(children: [
+        Container(
+          width: 8, height: 8,
+          margin: const EdgeInsets.only(right: 10),
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: AppTheme.alertRed,
+            boxShadow: [BoxShadow(color: AppTheme.alertRed.withOpacity(0.5),
+                blurRadius: 6, spreadRadius: 1)],
           ),
-          Expanded(child: Text(app.name,
-              style: AppTheme.bodyLarge.copyWith(
-                  fontWeight: FontWeight.w600,
-                  color: (app.activeNow || app.recentlyActive)
-                      ? AppTheme.textPrimary : AppTheme.textSecondary),
-              overflow: TextOverflow.ellipsis)),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-            decoration: BoxDecoration(
-              color: tierColor.withOpacity(0.15),
-              borderRadius: BorderRadius.circular(4),
-              border: Border.all(color: tierColor.withOpacity(0.5)),
-            ),
-            child: Text(tierLabel, style: AppTheme.labelSmall.copyWith(
-                color: tierColor, fontSize: 8, letterSpacing: 0.8)),
-          ),
-        ]),
-        const SizedBox(height: 3),
-        Text(app.pkg, style: AppTheme.bodyMedium.copyWith(
-            color: AppTheme.textMuted, fontSize: 10),
-            overflow: TextOverflow.ellipsis),
-        if (app.bgHrs > 0) ...[
-          const SizedBox(height: 2),
-          Text('Background today: ${app.bgHrs.toStringAsFixed(1)}h',
-              style: AppTheme.bodyMedium.copyWith(
-                  color: AppTheme.textMuted, fontSize: 10)),
-        ],
-        if (warningText != null) ...[
-          const SizedBox(height: 8),
-          Container(
-            padding: const EdgeInsets.all(8),
-            decoration: BoxDecoration(
-              color: tierColor.withOpacity(0.07),
-              borderRadius: BorderRadius.circular(4),
-              border: Border.all(color: tierColor.withOpacity(0.3)),
-            ),
-            child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Icon(Icons.warning_amber_rounded, size: 13, color: tierColor),
-              const SizedBox(width: 6),
-              Expanded(child: Text(warningText,
+        ),
+        Expanded(child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(name, style: AppTheme.bodyLarge.copyWith(
+                fontWeight: FontWeight.w600, color: AppTheme.textPrimary),
+                overflow: TextOverflow.ellipsis),
+            Text(pkg, style: AppTheme.bodyMedium.copyWith(
+                color: AppTheme.textMuted, fontSize: 10),
+                overflow: TextOverflow.ellipsis),
+            if (parts.isNotEmpty)
+              Text('Has ${parts.join(" + ")} permission',
                   style: AppTheme.bodyMedium.copyWith(
-                      color: tierColor.withOpacity(0.9), fontSize: 11))),
-            ]),
+                      color: AppTheme.alertRed.withOpacity(0.8), fontSize: 10)),
+          ],
+        )),
+        if (likely)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+            decoration: BoxDecoration(
+              color: AppTheme.alertOrange.withOpacity(0.15),
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(color: AppTheme.alertOrange.withOpacity(0.4)),
+            ),
+            child: Text('RECENTLY\nACTIVE',
+                style: AppTheme.labelSmall.copyWith(
+                    color: AppTheme.alertOrange, fontSize: 8),
+                textAlign: TextAlign.center),
           ),
-        ],
       ]),
     );
   }
 }
 
-// ── Model ──────────────────────────────────────────────────────────────────
+// ── Permission Tile ───────────────────────────────────────────────────────
 
-class _SensorApp {
-  final String pkg;
-  final String name;
-  final bool activeNow;
-  final bool recentlyActive;
-  final double bgHrs;
+class _PermTile extends StatelessWidget {
+  final _PermApp app;
+  final bool hardwareOn;
+  const _PermTile({required this.app, required this.hardwareOn});
 
-  const _SensorApp({
-    required this.pkg, required this.name,
-    required this.activeNow, required this.recentlyActive,
-    required this.bgHrs,
-  });
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: AppTheme.backgroundCard,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: hardwareOn && app.recentFg
+              ? AppTheme.alertOrange.withOpacity(0.45)
+              : AppTheme.borderColor,
+        ),
+      ),
+      child: Row(children: [
+        Container(width: 6, height: 6,
+          margin: const EdgeInsets.only(right: 10),
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: hardwareOn && app.recentFg
+                ? AppTheme.alertOrange : AppTheme.textMuted,
+          ),
+        ),
+        Expanded(child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(app.name, style: AppTheme.bodyMedium.copyWith(
+                fontWeight: FontWeight.w600, color: AppTheme.textPrimary),
+                overflow: TextOverflow.ellipsis),
+            Text(app.pkg, style: AppTheme.bodyMedium.copyWith(
+                color: AppTheme.textMuted, fontSize: 10),
+                overflow: TextOverflow.ellipsis),
+          ],
+        )),
+        if (app.recentFg)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+            decoration: BoxDecoration(
+              color: AppTheme.alertOrange.withOpacity(0.12),
+              borderRadius: BorderRadius.circular(4),
+            ),
+            child: Text('RECENT FG', style: AppTheme.labelSmall.copyWith(
+                color: AppTheme.alertOrange, fontSize: 8)),
+          ),
+      ]),
+    );
+  }
+}
+
+class _PermApp {
+  final String pkg, name;
+  final bool recentFg;
+  const _PermApp({required this.pkg, required this.name, required this.recentFg});
 }

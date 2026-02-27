@@ -1,10 +1,9 @@
 import 'dart:async';
+import 'package:postinstallation_rat3/core/constants/app_constants.dart';
 import 'package:postinstallation_rat3/core/utils/app_utils.dart';
 import 'package:postinstallation_rat3/data/models/app_models.dart';
 import 'package:postinstallation_rat3/data/services/notification_service.dart';
 import 'package:postinstallation_rat3/data/services/storage_service.dart';
-import 'package:postinstallation_rat3/core/constants/app_constants.dart';
-
 
 /// Layer 4 – Alert Engine
 ///
@@ -154,6 +153,36 @@ class AlertEngine {
     await _storageService.saveAlerts([]);
     if (!_alertsController.isClosed) _alertsController.add([]);
     AppLogger.info(_tag, 'All alerts cleared');
+  }
+
+  /// Called at the START of every new scan.
+  ///
+  /// ONLY clears app-scan alerts + their IDs.
+  /// Persistent device-state alerts (USB debug, root, dev options) are KEPT
+  /// in _seenIds so they never repeat every scan — user sees them once.
+  Future<void> resetForNewScan() async {
+    // Remove only app-scan alerts from the visible list
+    _alerts.removeWhere((a) =>
+        a.source == 'App Scanner' || a.id.startsWith('appscan_'));
+
+    // Clear only app-scan IDs — persistent device-state IDs stay
+    _seenIds.removeWhere((id) => id.startsWith('appscan_'));
+
+    // Clear title cooldown only for app-scan related titles
+    _titleLastSeen.removeWhere((title, _) {
+      final t = title.toLowerCase();
+      return t.contains('suspicious') ||
+             t.contains('malicious') ||
+             t.contains('package') ||
+             t.contains('permission risk') ||
+             t.contains('app scan');
+    });
+
+    await _storageService.saveAlerts(_alerts.take(100).toList());
+    if (!_alertsController.isClosed) {
+      _alertsController.add(List.unmodifiable(_alerts));
+    }
+    AppLogger.info(_tag, 'Scan reset — app alerts cleared, device alerts preserved');
   }
 
   List<AlertEvent> getAlertsBySeverity(AlertSeverity severity) =>

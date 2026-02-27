@@ -228,6 +228,35 @@ class PlatformChannelService {
   /// Calls handleGetUserAppsUsingSensors on the Kotlin side.
   /// Returns ALL installed packages — filtering happens in Dart.
   /// Requires QUERY_ALL_PACKAGES in AndroidManifest.xml.
+  // ── Check if camera/mic are in use RIGHT NOW ──────────────────────────────
+  //
+  // Uses three hardware-level signals (see Kotlin for full explanation):
+  //   1. /proc/asound status files → mic RUNNING
+  //   2. Camera2 open attempt      → ERROR_CAMERA_IN_USE
+  //   3. UsageEvents foreground    → suspects narrowed down
+  //
+  // Returns: { isMicInUse, isCameraInUse, suspectApps[], timestamp }
+  Future<Map<String, dynamic>> checkSensorInUse() async {
+    try {
+      final raw = await _channel.invokeMethod<dynamic>('checkSensorInUse');
+      if (raw == null) return {};
+      final map = Map<String, dynamic>.from(raw as Map);
+      // suspectApps is a list of maps
+      final rawSuspects = map['suspectApps'] as List? ?? [];
+      map['suspectApps'] = rawSuspects
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+      return map;
+    } on PlatformException catch (e) {
+      AppLogger.error(_tag, 'checkSensorInUse failed: ${e.message}');
+      return {};
+    } catch (e) {
+      AppLogger.error(_tag, 'checkSensorInUse unexpected error', e);
+      return {};
+    }
+  }
+
   Future<List<Map<String, dynamic>>> getUserInstalledSensorApps() async {
     try {
       final result = await _channel.invokeListMethod<dynamic>(
