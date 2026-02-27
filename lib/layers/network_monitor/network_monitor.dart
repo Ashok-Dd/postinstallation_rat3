@@ -99,14 +99,41 @@ class NetworkMonitor {
         }
       }
 
+      // ── Self + system exclusion list ────────────────────────────────────
+      // NEVER report on our own app under any circumstances
+      const selfPackage = 'com.example.rat3';
+
+      // Skip all well-known system / Google infrastructure packages
+      bool _shouldSkip(String pkg) {
+        if (pkg == selfPackage) return true;
+        const skip = [
+          'com.android.', 'android.', 'com.google.android.gms',
+          'com.google.android.gsf', 'com.google.android.webview',
+          'com.google.android.networkstack', 'com.google.android.permissioncontroller',
+          'com.google.android.cellbroadcastreceiver',
+          'com.google.android.captiveportallogin',
+          'com.google.android.connectivity',
+          'com.google.android.gapps',
+          'com.google.android.syncadapters',
+          'com.google.android.partnersetup',
+        ];
+        for (final s in skip) {
+          if (pkg.startsWith(s) || pkg == s.replaceAll('.', '')) return true;
+        }
+        return false;
+      }
+
       // Process each app that has network activity
       for (final app in appNetUsage) {
         final pkgName = app['packageName'] as String? ?? '';
-        final appName = app['appName'] as String? ?? pkgName;
-        final txBytes = (app['txBytes'] as num?)?.toInt() ?? 0;
-        final rxBytes = (app['rxBytes'] as num?)?.toInt() ?? 0;
+        final appName = app['appName']     as String? ?? pkgName;
+        final txBytes = (app['txBytes']    as num?)?.toInt() ?? 0;
+        final rxBytes = (app['rxBytes']    as num?)?.toInt() ?? 0;
 
-        // Skip apps with no meaningful traffic
+        // Skip self and system packages
+        if (_shouldSkip(pkgName)) continue;
+
+        // Skip apps with no meaningful traffic (< 1 KB)
         if (txBytes < 1024 && rxBytes < 1024) continue;
 
         // Detect ACTIVE upload: compare with previous snapshot

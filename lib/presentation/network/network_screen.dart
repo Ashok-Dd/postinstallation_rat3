@@ -21,6 +21,7 @@ class NetworkScreen extends StatelessWidget {
 
     return Scaffold(
       backgroundColor: AppTheme.backgroundPrimary,
+      floatingActionButton: _ScanFab(ctrl: ctrl),
       body: connections.isEmpty
           ? _buildEmpty(context, ctrl)
           : CustomScrollView(
@@ -356,4 +357,35 @@ class _ConnectionTile extends StatelessWidget {
     TrafficCategory.suspicious => AppTheme.neonOrange,
     TrafficCategory.safe       => AppTheme.neonGreen,
   };
+}
+
+// ── Scan FAB ──────────────────────────────────────────────────────────────
+
+class _ScanFab extends StatelessWidget {
+  final AppController ctrl;
+  const _ScanFab({required this.ctrl});
+
+  @override
+  Widget build(BuildContext context) {
+    return FloatingActionButton.extended(
+      onPressed: ctrl.isScanning ? null : ctrl.performScan,
+      backgroundColor: AppTheme.neonGreen.withOpacity(0.12),
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(color: AppTheme.neonGreen.withOpacity(0.5)),
+      ),
+      icon: ctrl.isScanning
+          ? const SizedBox(
+              width: 16, height: 16,
+              child: CircularProgressIndicator(
+                  strokeWidth: 2, color: AppTheme.neonGreen))
+          : const Icon(Icons.radar, color: AppTheme.neonGreen, size: 18),
+      label: Text(
+        ctrl.isScanning ? 'SCANNING…' : 'SCAN NOW',
+        style: AppTheme.labelSmall.copyWith(
+            color: AppTheme.neonGreen, letterSpacing: 1.5),
+      ),
+    );
+  }
 }

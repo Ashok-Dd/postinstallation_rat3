@@ -2,8 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:postinstallation_rat3/core/themes/app_theme.dart';
 import 'package:postinstallation_rat3/core/utils/app_utils.dart';
-import 'package:postinstallation_rat3/core/constants/app_constants.dart';
 import 'package:postinstallation_rat3/data/models/app_models.dart';
+import 'package:postinstallation_rat3/core/constants/app_constants.dart';
 import 'package:postinstallation_rat3/data/services/app_controller.dart';
 import 'package:postinstallation_rat3/widgets/common_widgets.dart';
 import 'package:postinstallation_rat3/widgets/risk_ball.dart';
@@ -19,6 +19,23 @@ class DashboardScreen extends StatelessWidget {
 
     return Scaffold(
       backgroundColor: AppTheme.backgroundPrimary,
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: ctrl.isScanning ? null : ctrl.performScan,
+        backgroundColor: AppTheme.neonGreen.withOpacity(0.12),
+        elevation: 0,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: BorderSide(color: AppTheme.neonGreen.withOpacity(0.5)),
+        ),
+        icon: ctrl.isScanning
+            ? const SizedBox(width: 16, height: 16,
+                child: CircularProgressIndicator(
+                    strokeWidth: 2, color: AppTheme.neonGreen))
+            : const Icon(Icons.radar, color: AppTheme.neonGreen, size: 18),
+        label: Text(ctrl.isScanning ? 'SCANNING…' : 'SCAN NOW',
+            style: AppTheme.labelSmall.copyWith(
+                color: AppTheme.neonGreen, letterSpacing: 1.5)),
+      ),
       body: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(16, 16, 16, 100),
         child: Column(
@@ -45,11 +62,10 @@ class DashboardScreen extends StatelessWidget {
         Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('RAT-PREVENTION',
-                style: AppTheme.headlineLarge.copyWith(
-                  color: AppTheme.neonGreen,
-                  fontSize: 20,
-                )),
+            Text('RAT-PREVENTION', style: AppTheme.headlineLarge.copyWith(
+              color: AppTheme.neonGreen,
+              fontSize: 20,
+            )),
             Text('POST-INSTALLATION MONITOR', style: AppTheme.labelSmall),
           ],
         ),
@@ -179,14 +195,11 @@ class DashboardScreen extends StatelessWidget {
         children: [
           const SectionHeader(title: 'Risk Breakdown'),
           const SizedBox(height: 16),
-          _buildContribRow(
-              'Runtime Behavior', score.runtimeContribution, AppTheme.neonCyan),
+          _buildContribRow('Runtime Behavior', score.runtimeContribution, AppTheme.neonCyan),
           const SizedBox(height: 10),
-          _buildContribRow('Network Traffic', score.networkContribution,
-              AppTheme.neonOrange),
+          _buildContribRow('Network Traffic', score.networkContribution, AppTheme.neonOrange),
           const SizedBox(height: 10),
-          _buildContribRow('Permission Abuse', score.permissionContribution,
-              AppTheme.neonRed),
+          _buildContribRow('Permission Abuse', score.permissionContribution, AppTheme.neonRed),
         ],
       ),
     );

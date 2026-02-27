@@ -223,19 +223,29 @@ class PlatformChannelService {
 
   // ── App Permissions (single app) ──────────────────────────────────────────
 
-  Future<List<Map<String, dynamic>>> getAppPermissions(String packageName) async {
+  // ── User Installed Apps (with sensor permissions) ─────────────────────────
+
+  /// Calls handleGetUserAppsUsingSensors on the Kotlin side.
+  /// Returns ALL installed packages — filtering happens in Dart.
+  /// Requires QUERY_ALL_PACKAGES in AndroidManifest.xml.
+  Future<List<Map<String, dynamic>>> getUserInstalledSensorApps() async {
     try {
       final result = await _channel.invokeListMethod<dynamic>(
-        'getAppPermissions',
-        {'packageName': packageName},
+        'getUserInstalledSensorApps',
       );
-      if (result == null) return [];
+      if (result == null) {
+        AppLogger.warning(_tag, 'getUserInstalledSensorApps: null result');
+        return [];
+      }
       return result
           .whereType<Map>()
           .map((e) => Map<String, dynamic>.from(e))
           .toList();
     } on PlatformException catch (e) {
-      AppLogger.error(_tag, 'getAppPermissions failed: ${e.message}');
+      AppLogger.error(_tag, 'getUserInstalledSensorApps failed: ${e.message}');
+      return [];
+    } catch (e) {
+      AppLogger.error(_tag, 'getUserInstalledSensorApps unexpected error', e);
       return [];
     }
   }

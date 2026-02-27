@@ -75,6 +75,7 @@ class MainActivity : FlutterActivity() {
                     "getActiveSensors"                    -> handleGetActiveSensors(result)
                     "getAppPermissions"                   -> handleGetAppPermissions(call, result)
                     "getAppNetworkUsage"                  -> handleGetAppNetworkUsage(result)
+                    "getUserInstalledSensorApps"          -> handleGetUserAppsUsingSensors(result)
                     else                                  -> result.notImplemented()
                 }
             }
@@ -404,6 +405,163 @@ class MainActivity : FlutterActivity() {
     }
 
     // ═══════════════════════════════════════════════════════════════════════
+    //  GET USER INSTALLED APPS WITH SENSOR PERMISSIONS
+    //  Called by SensorScanScreen via getUserInstalledSensorApps().
+    //  Returns every non-system user app with:
+    //    • which sensor permissions (camera/mic/location) are GRANTED
+    //    • whether it is currently running
+    //    • background usage time today
+    // ═══════════════════════════════════════════════════════════════════════
+
+    private fun handleGetUserAppsUsingSensors(result: MethodChannel.Result) {
+        Thread {
+            try {
+                val pm  = applicationContext.packageManager
+                val aom = getSystemService(APP_OPS_SERVICE) as AppOpsManager
+                val nowMs = System.currentTimeMillis()
+
+                // ── Step 1: Get all installed packages ───────────────────────
+                val flags = PackageManager.GET_PERMISSIONS
+                val packages = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(flags.toLong()))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getInstalledPackages(flags)
+                }
+
+                Log.d(TAG, "getUserAppsUsingSensors: raw package count = ${packages.size}")
+
+                val usageMap = getUsageStatsMap()
+
+                val sensorPermissions = setOf(
+                    "android.permission.CAMERA",
+                    "android.permission.RECORD_AUDIO",
+                    "android.permission.ACCESS_FINE_LOCATION",
+                    "android.permission.ACCESS_COARSE_LOCATION",
+                    "android.permission.ACCESS_BACKGROUND_LOCATION",
+                )
+
+                // AppOpsManager.OPSTR_* string constants are used with checkOpNoThrow.
+                // No integer op codes needed.
+
+                val list = ArrayList<Map<String, Any>>()
+
+                for (pkg in packages) {
+                    try {
+                        val appInfo = pkg.applicationInfo ?: continue
+                        if (pkg.packageName == packageName) continue
+
+                        val isSystem = (appInfo.flags and
+                            android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
+                        val isUpdatedSystem = (appInfo.flags and
+                            android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+                        if (isSystem && !isUpdatedSystem) continue
+
+                        val appName = try {
+                            pm.getApplicationLabel(appInfo).toString()
+                        } catch (_: Exception) { pkg.packageName }
+
+                        val uid = appInfo.uid
+
+                        // ── Granted sensor permissions ───────────────────────
+                        val grantedSensors = mutableListOf<String>()
+                        val reqPerms = pkg.requestedPermissions ?: emptyArray()
+                        val reqFlags = pkg.requestedPermissionsFlags ?: IntArray(0)
+                        for (i in reqPerms.indices) {
+                            val perm = reqPerms[i]
+                            if (perm !in sensorPermissions) continue
+                            val isGranted = i < reqFlags.size &&
+                                (reqFlags[i] and PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0
+                            if (isGranted) grantedSensors.add(perm)
+                        }
+
+                        // ── AppOps: detect active sensor use ─────────────────
+                        // checkOpNoThrow(op, uid, packageName) returns:
+                        //   MODE_ALLOWED (0) = permission granted and not blocked
+                        //   MODE_IGNORED (1) = app is currently using it
+                        //   anything else    = blocked / not applicable
+                        //
+                        // We call noteOpNoThrow which records usage — but since
+                        // we can't call noteOp on other apps, we instead use
+                        // unsafeCheckOpRawNoThrow (API 29+) or checkOpNoThrow.
+                        // The practical approach: use UsageStatsManager with a
+                        // 5-second window to detect very recent foreground, AND
+                        // checkOpNoThrow to confirm the op is currently allowed.
+                        // An app actively using camera will be in foreground AND
+                        // have the op allowed.
+
+                        // Was this app in foreground in the last 5 seconds?
+                        val recentFgMs: Long = run {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+                                val usm = getSystemService(Context.USAGE_STATS_SERVICE)
+                                    as? UsageStatsManager
+                                val end   = nowMs
+                                val start = nowMs - 60_000L
+                                val stats: List<android.app.usage.UsageStats>? =
+                                    usm?.queryUsageStats(
+                                        UsageStatsManager.INTERVAL_DAILY, start, end)
+                                stats?.firstOrNull { it.packageName == pkg.packageName }
+                                    ?.lastTimeUsed ?: 0L
+                            } else 0L
+                        }
+                        val wasRecentFg = recentFgMs > 0L && (nowMs - recentFgMs) < 60_000L
+                        val wasVeryRecentFg = recentFgMs > 0L && (nowMs - recentFgMs) < 5_000L
+
+                        // checkOpNoThrow: MODE_ALLOWED=0 means granted+active
+                        val camMode = aom.checkOpNoThrow(
+                            AppOpsManager.OPSTR_CAMERA, uid, pkg.packageName)
+                        val micMode = aom.checkOpNoThrow(
+                            AppOpsManager.OPSTR_RECORD_AUDIO, uid, pkg.packageName)
+                        val locMode = aom.checkOpNoThrow(
+                            AppOpsManager.OPSTR_FINE_LOCATION, uid, pkg.packageName)
+
+                        val camAllowed = camMode == AppOpsManager.MODE_ALLOWED
+                        val micAllowed = micMode == AppOpsManager.MODE_ALLOWED
+                        val locAllowed = locMode == AppOpsManager.MODE_ALLOWED
+
+                        // ACTIVE NOW = op is allowed AND app was in foreground
+                        // very recently (within 5s). This is the most reliable
+                        // cross-version detection available without system perms.
+                        val isCameraActiveNow   = camAllowed && wasVeryRecentFg
+                        val isMicActiveNow      = micAllowed && wasVeryRecentFg
+                        val isLocationActiveNow = locAllowed && wasVeryRecentFg
+                        val isCameraRecent      = camAllowed && wasRecentFg
+                        val isMicRecent         = micAllowed && wasRecentFg
+                        val isLocationRecent    = locAllowed && wasRecentFg
+
+                        val bgTimeMs  = usageMap[pkg.packageName] ?: 0L
+                        val bgTimeHrs = bgTimeMs / 3600000.0
+
+                        list.add(hashMapOf(
+                            "packageName"           to pkg.packageName,
+                            "appName"               to appName,
+                            "grantedSensors"        to grantedSensors,
+                            "isCurrentlyRunning"    to (isCameraActiveNow || isMicActiveNow || isLocationActiveNow),
+                            "backgroundTimeHrs"     to bgTimeHrs,
+                            "isSystemApp"           to isSystem,
+                            "isCameraActiveNow"     to isCameraActiveNow,
+                            "isMicActiveNow"        to isMicActiveNow,
+                            "isLocationActiveNow"   to isLocationActiveNow,
+                            "isCameraRecent"        to isCameraRecent,
+                            "isMicRecent"           to isMicRecent,
+                            "isLocationRecent"      to isLocationRecent,
+                        ))
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Skip ${pkg.packageName}: ${e.message}")
+                    }
+                }
+
+                Log.d(TAG, "getUserAppsUsingSensors: returning ${list.size} apps")
+                runOnUiThread { result.success(list) }
+
+            } catch (e: Exception) {
+                Log.e(TAG, "getUserAppsUsingSensors ERROR", e)
+                runOnUiThread { result.error("APP_SCAN_FAILED", e.message, null) }
+            }
+        }.start()
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
     //  ACTIVE SENSORS
     //  Returns which hardware sensors are currently registered by apps.
     //  Uses SensorManager — real hardware data.
@@ -488,15 +646,24 @@ class MainActivity : FlutterActivity() {
 
             for (pkg in packages) {
                 try {
-                    val uid = pkg.applicationInfo?.uid ?: continue
+                    // Never report on our own app
+                    if (pkg.packageName == packageName) continue
+
+                    val appInfo = pkg.applicationInfo ?: continue
+
+                    // Skip system apps
+                    val isSystem = (appInfo.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
+                    val isUpdatedSystem = (appInfo.flags and android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+                    if (isSystem && !isUpdatedSystem) continue
+
+                    val uid = appInfo.uid
                     val tx  = TrafficStats.getUidTxBytes(uid)
                     val rx  = TrafficStats.getUidRxBytes(uid)
 
-                    // Skip apps with no traffic
                     if (tx <= 0 && rx <= 0) continue
 
                     val appName = try {
-                        pm.getApplicationLabel(pkg.applicationInfo!!).toString()
+                        pm.getApplicationLabel(appInfo).toString()
                     } catch (_: Exception) { pkg.packageName }
 
                     usageList.add(mapOf(
@@ -510,7 +677,6 @@ class MainActivity : FlutterActivity() {
                 } catch (_: Exception) {}
             }
 
-            // Sort by total data usage, highest first
             usageList.sortByDescending { (it["totalBytes"] as? Long) ?: 0L }
             result.success(usageList)
         } catch (e: Exception) {

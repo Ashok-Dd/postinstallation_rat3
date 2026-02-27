@@ -104,7 +104,7 @@ class AppTheme {
         elevation: 0,
         centerTitle: false,
         titleTextStyle: TextStyle(
-          fontFamily: 'Courier',
+          fontFamily: 'Inter',
           fontSize: 18,
           fontWeight: FontWeight.w700,
           color: neonGreen,
@@ -127,12 +127,12 @@ class AppTheme {
         type: BottomNavigationBarType.fixed,
         elevation: 0,
         selectedLabelStyle: TextStyle(
-          fontFamily: 'Courier',
+          fontFamily: 'Inter',
           fontSize: 10,
           letterSpacing: 0.5,
         ),
         unselectedLabelStyle: TextStyle(
-          fontFamily: 'Courier',
+          fontFamily: 'Inter',
           fontSize: 10,
         ),
       ),
@@ -145,7 +145,7 @@ class AppTheme {
           backgroundColor: neonGreen,
           foregroundColor: backgroundPrimary,
           textStyle: const TextStyle(
-            fontFamily: 'Courier',
+            fontFamily: 'Inter',
             fontWeight: FontWeight.w700,
             letterSpacing: 1.5,
           ),
@@ -161,7 +161,7 @@ class AppTheme {
         overlayColor: Color(0x2200FF88),
         valueIndicatorColor: backgroundElevated,
         valueIndicatorTextStyle: TextStyle(
-          fontFamily: 'Courier',
+          fontFamily: 'Inter',
           color: neonGreen,
           fontWeight: FontWeight.w700,
         ),
@@ -181,7 +181,7 @@ class AppTheme {
       snackBarTheme: const SnackBarThemeData(
         backgroundColor: backgroundElevated,
         contentTextStyle: TextStyle(
-          fontFamily: 'Courier',
+          fontFamily: 'Inter',
           color: textPrimary,
         ),
         shape: RoundedRectangleBorder(),

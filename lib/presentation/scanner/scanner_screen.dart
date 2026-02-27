@@ -7,6 +7,7 @@ import 'package:postinstallation_rat3/core/utils/app_utils.dart';
 import 'package:postinstallation_rat3/data/services/app_controller.dart';
 import 'package:postinstallation_rat3/widgets/common_widgets.dart';
 import 'package:postinstallation_rat3/presentation/app_scan/app_scan_screen.dart';
+import 'package:postinstallation_rat3/presentation/sensors/sensor_scan_screen.dart';
 
 class ScannerScreen extends StatefulWidget {
   const ScannerScreen({super.key});
@@ -99,53 +100,55 @@ class _ScannerScreenState extends State<ScannerScreen>
             const SizedBox(height: 24),
             _buildLayerStatus(ctrl),
             const SizedBox(height: 24),
-            _buildScanAllAppsButton(),
+            // Two deep-scan buttons side by side
+            Row(children: 
+            [
+              
+              Expanded(child: _buildNavButton(
+                label: 'SENSOR SCAN',
+                sub: 'Camera, mic & location access',
+                icon: Icons.sensors,
+                color: AppTheme.neonCyan,
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => const SensorScanScreen()),
+                ),
+              )),
+            ]),
           ],
         ),
       ),
     );
   }
 
-  Widget _buildScanAllAppsButton() {
+  Widget _buildNavButton({
+    required String label,
+    required String sub,
+    required IconData icon,
+    required Color color,
+    required VoidCallback onTap,
+  }) {
     return GestureDetector(
-      onTap: () => Navigator.of(context).push(
-        MaterialPageRoute(builder: (_) => const AppScanScreen()),
-      ),
+      onTap: onTap,
       child: Container(
-        width: double.infinity,
-        padding: const EdgeInsets.symmetric(vertical: 18),
+        padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 12),
         decoration: BoxDecoration(
-          color: AppTheme.neonGreen.withOpacity(0.08),
+          color: color.withOpacity(0.07),
           borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: AppTheme.neonGreen.withOpacity(0.6), width: 1.5),
-          boxShadow: [
-            BoxShadow(
-              color: AppTheme.neonGreen.withOpacity(0.15),
-              blurRadius: 16,
-              spreadRadius: 2,
-            ),
-          ],
+          border: Border.all(color: color.withOpacity(0.55), width: 1.5),
+          boxShadow: [BoxShadow(
+              color: color.withOpacity(0.12), blurRadius: 14, spreadRadius: 1)],
         ),
         child: Column(children: [
-          const Icon(Icons.security_rounded, color: AppTheme.neonGreen, size: 32),
+          Icon(icon, color: color, size: 28),
           const SizedBox(height: 8),
-          Text(
-            'SCAN ALL APPS',
-            style: AppTheme.labelSmall.copyWith(
-              color: AppTheme.neonGreen,
-              fontWeight: FontWeight.w800,
-              letterSpacing: 3,
-              fontSize: 14,
-            ),
-          ),
+          Text(label, style: AppTheme.labelSmall.copyWith(
+              color: color, fontWeight: FontWeight.w800,
+              letterSpacing: 1.5, fontSize: 11),
+              textAlign: TextAlign.center),
           const SizedBox(height: 4),
-          Text(
-            'Detect malicious, suspicious & sideloaded apps',
-            style: AppTheme.bodyMedium.copyWith(
-              color: AppTheme.neonGreen.withOpacity(0.6),
-              fontSize: 11,
-            ),
-          ),
+          Text(sub, style: AppTheme.bodyMedium.copyWith(
+              color: color.withOpacity(0.6), fontSize: 10),
+              textAlign: TextAlign.center),
         ]),
       ),
     );
