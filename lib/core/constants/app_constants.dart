@@ -12,8 +12,8 @@ class AppConstants {
   static const int dangerThreshold = 80;
 
   // Scan Intervals (in minutes)
-  static const List<int> scanIntervals = [30, 60, 120, 180];
-  static const int defaultScanInterval = 30;
+  static const List<int> scanIntervals = [10 , 30, 60, 120, 180];
+  static const int defaultScanInterval = 10;
 
   // CPU Spike Threshold (percentage)
   static const double cpuSpikeThreshold = 80.0;

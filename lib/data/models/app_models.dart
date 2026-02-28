@@ -134,9 +134,13 @@ class PermissionUsage {
 class RiskScore {
   final int score; // 0–100
   final RiskLevel level;
-  final double runtimeContribution;
+  // 6-category breakdown
+  final double runtimeContribution;    // system security sub-score
   final double networkContribution;
   final double permissionContribution;
+  final double sensorContribution;     // new
+  final double appContribution;        // new
+  final double aggregatedContribution; // new
   final DateTime calculatedAt;
 
   const RiskScore({
@@ -145,6 +149,9 @@ class RiskScore {
     required this.runtimeContribution,
     required this.networkContribution,
     required this.permissionContribution,
+    this.sensorContribution     = 0,
+    this.appContribution        = 0,
+    this.aggregatedContribution = 0,
     required this.calculatedAt,
   });
 

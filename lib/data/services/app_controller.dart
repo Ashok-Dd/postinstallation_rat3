@@ -80,10 +80,10 @@ class AppController extends ChangeNotifier {
       );
 
       riskEngine = RiskEngine(
-        runtimeMonitor: runtimeMonitor,
+        platform:       platformService,
         networkMonitor: networkMonitor,
-        permissionTracker: permissionTracker,
         storageService: storageService,
+        alertEngine:    alertEngine,
       );
 
       // Wire all layer alert streams into the central Alert Engine
@@ -158,13 +158,18 @@ class AppController extends ChangeNotifier {
   // ── Manual / Auto Scan ────────────────────────────────────────────────────
 
   /// Runs a full real scan across all 3 layers in parallel.
+  /// Clears all previous alerts first so the user always sees a fresh set.
   Future<void> performScan() async {
     if (_isScanning) return;
     _isScanning = true;
     notifyListeners();
 
     try {
-      AppLogger.info(_tag, 'Starting full real scan…');
+      AppLogger.info(_tag, 'Starting full real scan — clearing old alerts…');
+      // Clear all previous alerts AND connections so user always sees fresh results
+      await alertEngine.resetForNewScan();
+      _connections = [];
+      notifyListeners();
 
       // Run all 3 layer scans in parallel for speed
       final results = await Future.wait([
@@ -183,8 +188,8 @@ class AppController extends ChangeNotifier {
         ..._connections.take(100 - netConnections.length),
       ];
 
-      // Recalculate risk score with real data
-      riskEngine.recalculate();
+      // Recalculate risk score using full feature engine
+      await riskEngine.recalculate();
 
       _lastScanTime = DateTime.now();
       await storageService.saveLastScanTime(_lastScanTime!);

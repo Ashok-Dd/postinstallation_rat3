@@ -24,7 +24,7 @@ class _AppShellState extends State<AppShell> {
       icon: Icons.shield_outlined,
       screen: DashboardScreen()
     ),
-    (label: 'Network', icon: Icons.wifi_outlined, screen: NetworkScreen()),
+    // (label: 'Network', icon: Icons.wifi_outlined, screen: NetworkScreen()),
     (
       label: 'Alerts',
       icon: Icons.notifications_none_rounded,
@@ -124,7 +124,7 @@ class _AppShellState extends State<AppShell> {
           elevation: 0,
           items: List.generate(_tabs.length, (i) {
             final tab = _tabs[i];
-            final showBadge = i == 2 && criticalCount > 0; // Alerts tab
+            final showBadge = i == 1 && criticalCount > 0; // Alerts tab
 
             return BottomNavigationBarItem(
               icon: Stack(

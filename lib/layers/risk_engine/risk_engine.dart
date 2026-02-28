@@ -2,122 +2,147 @@ import 'dart:async';
 import 'package:postinstallation_rat3/core/constants/app_constants.dart';
 import 'package:postinstallation_rat3/core/utils/app_utils.dart';
 import 'package:postinstallation_rat3/data/models/app_models.dart';
+import 'package:postinstallation_rat3/data/services/platform_channel_service.dart';
 import 'package:postinstallation_rat3/data/services/storage_service.dart';
-import 'package:postinstallation_rat3/layers/runtime_monitor/runtime_monitor.dart';
+import 'package:postinstallation_rat3/layers/alert_engine/alert_engine.dart';
+import 'package:postinstallation_rat3/layers/feature_engine/device_features.dart';
+import 'package:postinstallation_rat3/layers/feature_engine/feature_collector.dart';
+import 'package:postinstallation_rat3/layers/feature_engine/rule_based_scorer.dart';
 import 'package:postinstallation_rat3/layers/network_monitor/network_monitor.dart';
-import 'package:postinstallation_rat3/layers/permission_tracker/permission_tracker.dart';
 
-/// Layer 5 – Risk Scoring & Decision Engine
+/// Layer 5 – Risk Scoring & Decision Engine  (Feature-based rewrite)
 ///
-/// Responsibilities:
-///  • Aggregate inputs from all monitoring layers
-///  • Compute a composite 0–100 risk score
-///  • Decide the threat level: Safe / Suspicious / Dangerous
-///  • Emit real-time score updates to the Dashboard
+/// Flow:
+///   1. FeatureCollector.collect()  → DeviceFeatures (60+ signals)
+///   2. RuleBasedScorer.score()     → ScoredResult (6 sub-scores + rules)
+///   3. RiskScore emitted           → Dashboard + AlertEngine
 ///
-/// Weighting:
-///  • Runtime  → 35%
-///  • Network  → 45%
-///  • Permissions → 20%
+/// Weights:
+///   Sensor Behavior   25%
+///   Network/Resource  25%
+///   App Behavior      20%
+///   System Security   15%
+///   Permission Abuse  10%
+///   Aggregated         5%
 class RiskEngine {
   static const String _tag = 'RiskEngine';
 
-  static const double _weightRuntime = 0.35;
-  static const double _weightNetwork = 0.45;
-  static const double _weightPermissions = 0.20;
+  final PlatformChannelService _platform;
+  final NetworkMonitor         _networkMonitor;
+  final StorageService         _storageService;
+  final AlertEngine            _alertEngine;
 
-  final RuntimeMonitor _runtimeMonitor;
-  final NetworkMonitor _networkMonitor;
-  final PermissionTracker _permissionTracker;
-  final StorageService _storageService;
+  late final FeatureCollector _collector;
+  final      RuleBasedScorer  _scorer = RuleBasedScorer();
 
   final _scoreController = StreamController<RiskScore>.broadcast();
   Stream<RiskScore> get scoreStream => _scoreController.stream;
 
-  Timer? _recalcTimer;
-  RiskScore _currentScore = RiskScore.initial;
-  RiskScore get currentScore => _currentScore;
+  Timer?    _recalcTimer;
+  RiskScore _currentScore    = RiskScore.initial;
+  DeviceFeatures _lastFeatures = DeviceFeatures.empty();
+
+  RiskScore     get currentScore => _currentScore;
+  DeviceFeatures get lastFeatures => _lastFeatures;
 
   RiskEngine({
-    required RuntimeMonitor runtimeMonitor,
+    required PlatformChannelService platform,
     required NetworkMonitor networkMonitor,
-    required PermissionTracker permissionTracker,
     required StorageService storageService,
-  })  : _runtimeMonitor = runtimeMonitor,
-        _networkMonitor = networkMonitor,
-        _permissionTracker = permissionTracker,
-        _storageService = storageService;
+    required AlertEngine alertEngine,
+  })  : _platform       = platform,
+        _networkMonitor  = networkMonitor,
+        _storageService  = storageService,
+        _alertEngine     = alertEngine {
+    _collector = FeatureCollector(
+      platform:       platform,
+      networkMonitor: networkMonitor,
+    );
+  }
 
-  /// Start automatic recalculation every 30 seconds.
+  /// Start automatic recalculation every 60 seconds.
   void start() {
-    // Load persisted score as starting point
-    final savedScore = _storageService.loadRiskScore();
-    _currentScore = _buildScore(savedScore.toDouble(), 0, 0, 0);
-
-    _recalcTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+    final saved = _storageService.loadRiskScore();
+    AppLogger.info(_tag, 'Risk engine started (saved score: $saved)');
+    _recalcTimer = Timer.periodic(const Duration(seconds: 60), (_) {
       recalculate();
     });
-    AppLogger.info(_tag, 'Risk engine started');
   }
 
   void stop() {
     _recalcTimer?.cancel();
     _recalcTimer = null;
-    AppLogger.info(_tag, 'Risk engine stopped');
   }
 
-  /// Force an immediate recalculation. Called after a manual scan.
-  void recalculate() {
+  /// Full feature-based recalculation. Called after every scan.
+  Future<void> recalculate() async {
     try {
-      final runtime = _runtimeMonitor.calculateRiskContribution();
-      final network = _networkMonitor.calculateRiskContribution();
-      final permission = _permissionTracker.calculateRiskContribution();
+      AppLogger.info(_tag, 'Collecting features…');
+      final features = await _collector.collect();
+      _lastFeatures  = features;
 
-      final composite = (runtime * _weightRuntime) +
-          (network * _weightNetwork) +
-          (permission * _weightPermissions);
+      AppLogger.info(_tag, 'Scoring features…');
+      final result = _scorer.score(features);
 
-      final score = composite.clamp(0.0, 100.0);
-      _currentScore = _buildScore(score, runtime, network, permission);
+      AppLogger.info(_tag,
+          'Score: ${result.composite} [${_levelForScore(result.composite).label}] '
+          '— ${result.breakdown}');
+      AppLogger.info(_tag,
+          'Rules triggered: ${result.triggeredRules.length}');
 
-      // Persist
+      _currentScore = _buildScore(result);
       _storageService.saveRiskScore(_currentScore.score);
 
-      // Emit
+      // Inject rule-triggered alerts into the alert engine
+      _injectRuleAlerts(result, features);
+
       if (!_scoreController.isClosed) {
         _scoreController.add(_currentScore);
       }
-
-      AppLogger.info(
-          _tag,
-          'Risk score: ${_currentScore.score} [${_currentScore.level.label}] '
-          '(R:${runtime.toStringAsFixed(1)} N:${network.toStringAsFixed(1)} P:${permission.toStringAsFixed(1)})');
     } catch (e, st) {
       AppLogger.error(_tag, 'recalculate error', e, st);
     }
   }
 
-  RiskScore _buildScore(
-    double composite,
-    double runtime,
-    double network,
-    double permission,
-  ) {
-    final scoreInt = composite.round();
-    final level = _levelForScore(scoreInt);
+  // ── Alert injection ────────────────────────────────────────────────────────
 
+  void _injectRuleAlerts(ScoredResult result, DeviceFeatures f) {
+    // Only inject critical and high alerts — medium/low are too noisy
+    for (final rule in result.highPriorityRules) {
+      final alert = AlertEvent(
+        // ID is deterministic so alert engine dedup fires correctly
+        id:       'risk_rule_${rule.title.replaceAll(' ', '_').toLowerCase()}',
+        severity: rule.severity,
+        title:    rule.title,
+        description: rule.description,
+        userFriendlyMessage: rule.description,
+        timestamp: f.collectedAt,
+        source:   'Risk Engine',
+      );
+      _alertEngine.injectAlert(alert);
+    }
+  }
+
+  // ── Score building ─────────────────────────────────────────────────────────
+
+  RiskScore _buildScore(ScoredResult result) {
+    final level = _levelForScore(result.composite);
     return RiskScore(
-      score: scoreInt,
-      level: level,
-      runtimeContribution: runtime,
-      networkContribution: network,
-      permissionContribution: permission,
-      calculatedAt: DateTime.now(),
+      score:                  result.composite,
+      level:                  level,
+      runtimeContribution:    result.systemScore.toDouble(),
+      networkContribution:    result.networkScore.toDouble(),
+      permissionContribution: result.permissionScore.toDouble(),
+      // Extended sub-scores stored in the extra fields
+      sensorContribution:     result.sensorScore.toDouble(),
+      appContribution:        result.appScore.toDouble(),
+      aggregatedContribution: result.aggregatedScore.toDouble(),
+      calculatedAt:           DateTime.now(),
     );
   }
 
   RiskLevel _levelForScore(int score) {
-    if (score <= AppConstants.safeThreshold) return RiskLevel.safe;
+    if (score <= AppConstants.safeThreshold)       return RiskLevel.safe;
     if (score <= AppConstants.suspiciousThreshold) return RiskLevel.suspicious;
     return RiskLevel.dangerous;
   }
